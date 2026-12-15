@@ -186,6 +186,11 @@ class AudioEngine {
             loopEnd: 0,          // En segundos
             loopBeats: 4,        // Beats (puede ser fracción: 0.03125 = 1/32)
 
+            // Playback position tracking (extrapolated between coarse media-clock reads)
+            positionAnchor: null,
+            loopSeekGuardUntil: 0,
+            loopTimer: null,
+
             // Beat grid offset (time of first beat in seconds)
             beatOffset: 0,
 
@@ -557,6 +562,7 @@ class AudioEngine {
         }
 
         // Loop off: loopStart/loopEnd still point at the previous song
+        this.clearLoopTimer(deck);
         if (deck.loopEnabled) {
             deck.loopEnabled = false;
             deck.loopStart = 0;
@@ -851,6 +857,7 @@ class AudioEngine {
         deck.audioElement.play();
         deck.isPlaying = true;
         deck.isPaused = false;
+        this.anchorPosition(deckId, deck.audioElement.currentTime || 0);
 
         // If the master just (re)started, the slave is off-phase → re-capture
         if (deckId === this.masterDeckId) {
@@ -879,6 +886,8 @@ class AudioEngine {
 
         deck.audioElement.pause();
         deck.isPaused = true;
+        this.anchorPosition(deckId, deck.audioElement.currentTime || 0);
+        this.clearLoopTimer(deck);
         this.events.emit('pause', deckId);
     }
 
@@ -893,6 +902,8 @@ class AudioEngine {
 
         deck.isPlaying = false;
         deck.isPaused = false;
+        this.anchorPosition(deckId, deck.cuePoint || 0);
+        this.clearLoopTimer(deck);
 
         this.events.emit('stop', deckId);
     }
@@ -915,8 +926,121 @@ class AudioEngine {
 
         position = Utils.clamp(position, 0, deck.duration);
         deck.audioElement.currentTime = position;
+        this.anchorPosition(deckId, position);
 
         this.events.emit('seek', deckId, position);
+    }
+
+    /**
+     * Anchor the extrapolated playback position at a known media time.
+     */
+    anchorPosition(deckId, position, now = (typeof performance !== 'undefined' ? performance.now() : Date.now())) {
+        const deck = this.decks[deckId];
+        deck.positionAnchor = { raw: deck.audioElement ? (deck.audioElement.currentTime || 0) : position, at: now, position };
+    }
+
+    /**
+     * Playback position used for loop timing. The media element's currentTime
+     * refreshes coarsely (it can stay still for a couple of frames), so we
+     * extrapolate from the last real reading with performance.now() and the
+     * live playbackRate. This keeps the wrap on the beat instead of late and
+     * stops the loop length from drifting on every pass.
+     */
+    getPlaybackPosition(deckId, now = (typeof performance !== 'undefined' ? performance.now() : Date.now())) {
+        const deck = this.decks[deckId];
+        const audio = deck.audioElement;
+        if (!audio) return 0;
+
+        const raw = audio.currentTime || 0;
+        const anchor = deck.positionAnchor;
+
+        if (!deck.isPlaying || deck.isPaused || !anchor) {
+            deck.positionAnchor = { raw, at: now, position: raw };
+            return raw;
+        }
+
+        const rate = audio.playbackRate || 1;
+        let position = anchor.position + Math.max(0, (now - anchor.at) / 1000) * rate;
+
+        if (raw !== anchor.raw) {
+            // Ignore a stale pre-seek reading right after a loop wrap.
+            const guard = now < deck.loopSeekGuardUntil;
+            if (!guard || Math.abs(raw - position) < 0.25) {
+                deck.positionAnchor = { raw, at: now, position: raw };
+                return raw;
+            }
+        }
+
+        if (deck.duration && position > deck.duration) position = deck.duration;
+        return position;
+    }
+
+    clearLoopTimer(deck) {
+        if (deck.loopTimer) {
+            clearTimeout(deck.loopTimer);
+            deck.loopTimer = null;
+        }
+    }
+
+    /**
+     * Wrap the deck to the loop start if playback has reached loopEnd.
+     * Carries the sub-frame overshoot into the new pass so the loop keeps its
+     * exact beat length instead of drifting on every pass.
+     * Returns the new position when wrapped, or null.
+     */
+    tryLoopWrap(deckId, position, now) {
+        const deck = this.decks[deckId];
+        if (!deck.loopEnabled || deck.loopEnd <= deck.loopStart) return null;
+        if (position < deck.loopEnd) return null;
+
+        const loopLength = deck.loopEnd - deck.loopStart;
+        const overshoot = position - deck.loopEnd;
+        const carry = overshoot > 0 && overshoot < 0.25 ? (overshoot % loopLength) : 0;
+        const newPos = Utils.clamp(deck.loopStart + carry, 0, deck.duration);
+        deck.audioElement.currentTime = newPos;
+        deck.positionAnchor = {
+            raw: deck.audioElement.currentTime || newPos,
+            at: now,
+            position: newPos
+        };
+        deck.loopSeekGuardUntil = now + 150;
+        return newPos;
+    }
+
+    /**
+     * Schedule a precise wake-up right before loopEnd. The 30 FPS UI loop is
+     * too coarse for a clean wrap (it can land ~30 ms late); this timer fires
+     * within a few ms of the beat so the jump cuts as little as possible.
+     */
+    scheduleLoopWrap(deckId, position, now) {
+        const deck = this.decks[deckId];
+        this.clearLoopTimer(deck);
+        if (!deck.loopEnabled || !deck.isPlaying || deck.isPaused) return;
+        if (deck.loopEnd <= deck.loopStart) return;
+
+        const rate = deck.audioElement.playbackRate || 1;
+        const msLeft = ((deck.loopEnd - position) / rate) * 1000;
+        if (msLeft <= 0 || msLeft > 120) return; // far away: next UI tick will schedule
+
+        deck.loopTimer = setTimeout(() => this.onLoopTimer(deckId), Math.max(0, msLeft - 3));
+    }
+
+    onLoopTimer(deckId) {
+        const deck = this.decks[deckId];
+        deck.loopTimer = null;
+        if (!deck.loopEnabled || !deck.isPlaying || deck.isPaused) return;
+
+        const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+        const position = this.getPlaybackPosition(deckId, now);
+        if (this.tryLoopWrap(deckId, position, now) !== null) return;
+
+        if (deck.loopEnd > deck.loopStart) {
+            const rate = deck.audioElement.playbackRate || 1;
+            const msLeft = ((deck.loopEnd - position) / rate) * 1000;
+            if (msLeft > 0 && msLeft < 500) {
+                deck.loopTimer = setTimeout(() => this.onLoopTimer(deckId), Math.max(0, msLeft - 1));
+            }
+        }
     }
 
     /**
@@ -1452,13 +1576,14 @@ class AudioEngine {
         if (deck.loopEnabled) {
             // Disable loop
             deck.loopEnabled = false;
+            this.clearLoopTimer(deck);
             this.events.emit('loopDisabled', deckId);
         } else {
             // Enable loop at current position
-            if (!deck.bpm || deck.bpm <= 0) return;
+            if (!this.getGridBpm(deckId) || this.getGridBpm(deckId) <= 0) return;
 
-            // Cuantizar al beat más cercano
-            const currentPos = this.getPosition(deckId);
+            // Cuantizar al beat más cercano del beat grid
+            const currentPos = this.getPlaybackPosition(deckId);
             deck.loopStart = this.quantizeToNearestBeat(deckId, currentPos);
 
             this.calculateLoopEnd(deckId);
@@ -1468,18 +1593,22 @@ class AudioEngine {
     }
 
     /**
-     * Quantize a time position to the nearest beat
+     * Quantize a time position to the nearest beat of the detected beat grid.
      */
     quantizeToNearestBeat(deckId, time) {
         const deck = this.decks[deckId];
-        if (!deck.bpm || deck.bpm <= 0) return time;
+        const bpm = this.getGridBpm(deckId);
+        if (!bpm || bpm <= 0) return time;
 
         // Quantize against the detected beat grid (firstBeatTime offset) so a
         // loop wrap preserves beat phase for a synced deck.
-        const secondsPerBeat = 60 / deck.bpm;
+        const secondsPerBeat = 60 / bpm;
         const firstBeat = deck.beatGrid ? deck.beatGrid.firstBeatTime : 0;
         const beatNumber = Math.round((time - firstBeat) / secondsPerBeat);
-        return firstBeat + beatNumber * secondsPerBeat;
+        let snapped = firstBeat + beatNumber * secondsPerBeat;
+        if (snapped < 0) snapped = 0;
+        if (deck.duration && snapped > deck.duration) snapped = deck.duration;
+        return snapped;
     }
 
     /**
@@ -1487,11 +1616,12 @@ class AudioEngine {
      */
     calculateLoopEnd(deckId) {
         const deck = this.decks[deckId];
-        if (!deck.bpm || deck.bpm <= 0) return;
+        const bpm = this.getGridBpm(deckId);
+        if (!bpm || bpm <= 0) return;
 
         // seconds per beat = 60 / bpm
         // loop duration = beats * (60 / bpm)
-        const secondsPerBeat = 60 / deck.bpm;
+        const secondsPerBeat = 60 / bpm;
         const loopDuration = deck.loopBeats * secondsPerBeat;
         deck.loopEnd = deck.loopStart + loopDuration;
 
@@ -1587,12 +1717,13 @@ class AudioEngine {
                 this.refreshDeckEchoTime(deckId);
 
                 if (deck.isPlaying && !deck.isPaused) {
-                    const position = this.getPosition(deckId);
+                    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+                    let position = this.getPlaybackPosition(deckId, now);
 
-                    // Loop wrap: jump back to start when reaching end
-                    if (deck.loopEnabled && position >= deck.loopEnd) {
-                        deck.audioElement.currentTime = deck.loopStart;
-                    }
+                    // Loop wrap safeguard (the precise wrap is handled by loopTimer)
+                    const wrapped = this.tryLoopWrap(deckId, position, now);
+                    if (wrapped !== null) position = wrapped;
+                    this.scheduleLoopWrap(deckId, position, now);
 
                     this.events.emit('positionUpdate', deckId, position, deck.duration);
                 }
